@@ -2,7 +2,7 @@ package scenarios
 
 import io.gatling.core.Predef._
 import io.gatling.http.Predef._
-import utils.{Common, CsrfCheck, CsrfCheck2, Environment, Headers}
+import utils.{MultiUpload, Common, CsrfCheck, CsrfCheck2, Environment, Headers}
 import scala.util.Random
 
 
@@ -1298,24 +1298,11 @@ Click Access Code &  Enter Case ID & Pin, Continue
 	* Emails, screenshots, images and other media files, select choose file button, select file and then upload
 	======================================================================================*/
 
-	.group("PRL_C100ApplicantDashboard_660_UploadDocument") {
-       exec(http("PRL_C100ApplicantDashboard_660_005_UploadDocument")
-      .post(prlURL + "/applicant/documents/upload/media-files/upload-your-documents?docCategory=media-files&_csrf=#{csrf}")
-      .headers(Headers.navigationHeader)
-	  .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-	  .header("Content-Type","multipart/form-data")
-	  .bodyPart(RawFileBodyPart("uploadDocumentFileUpload", "PRL-ScreenShot.jpg")
-		.contentType("image/jpeg")
-		.fileName("PRL-ScreenShot.jpg")
-		.transferEncoding("binary"))
-		.asMultipartForm
-	  .formParam("filename", "PRL-ScreenShot.jpg")
-	  .formParam("uploadFile", "true")
-	  .check(CsrfCheck.save)
-      .check(substring("Remove")))
-    }
-
-    .pause(MinThinkTime, MaxThinkTime)
+	// Multi-file upload: one request per file (see utils/MultiUpload). Off by default = the single upload as before
+	.exec(MultiUpload.uploadDocuments(
+	  "PRL_C100ApplicantDashboard_660_UploadDocument",
+	  "PRL_C100ApplicantDashboard_660_005_UploadDocument",
+	  prlURL + "/applicant/documents/upload/media-files/upload-your-documents?docCategory=media-files&_csrf=#{csrf}"))
 
 	/*======================================================================================
 	* Emails, screenshots, images and other media files, Select checkbox declaration -> Continue

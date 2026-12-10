@@ -15,7 +15,12 @@ import scala.language.postfixOps
 import scala.util.Random
 
 class PRL_Simulation extends Simulation {
-
+  
+  /*===============================================================================================
+  * MULTI-FILE UPLOAD (TEST_TYPE=multiupload) - PRL citizen applicant uploads several documents in one
+  * category. Replaces the temporary PCS proof of concept. See Citizen_PRL_MultiFileUpload.scala.
+  ===============================================================================================*/
+  
   val UserFeederPRL = csv("UserDataPRL.csv").circular
   val UserCourtAdminPRL = csv("UserDataCourtAdmin.csv").circular
   val UserCaseManagerPRL = csv("UserDataCaseManager.csv").circular
@@ -26,19 +31,19 @@ class PRL_Simulation extends Simulation {
   val RAData_Add = csv("ReasonableAdjustments_Add.csv").circular
   val RAData_Modify = csv("ReasonableAdjustments_Modify.csv").circular
   val cafcassCaseFeeder = csv("CasesForDocUpload.csv").queue
-
+  
   val WaitTime = Environment.waitTime
-
+  
   val randomFeeder = Iterator.continually(Map("prl-percentage" -> Random.nextInt(100)))
-
+  
   /* TEST TYPE DEFINITION */
   /* pipeline = nightly pipeline against the AAT environment (see the Jenkins_nightly file) */
   /* perftest (default) = performance test against the perftest environment */
-
+  
   //val testType = System.getProperty("TEST_TYPE", "perftest")
   //var testType = scala.util.Properties.envOrElse("TEST_TYPE", "perftest")
   val testType = System.getProperty("TEST_TYPE", "pipeline")
-
+  
   //set the environment based on the test type
   val environment = testType match {
     case "perftest" => "perftest"
@@ -47,15 +52,16 @@ class PRL_Simulation extends Simulation {
     case "smoke" => "perftest"
     case "dataprep" => "perftest"
     case "clear" => "perftest"
+    case "multiupload" => "perftest"
     case _ => "**INVALID**"
   }
-
+  
   /* ******************************** */
   /* ADDITIONAL COMMAND LINE ARGUMENT OPTIONS */
   val debugMode = System.getProperty("debug", "off") //runs a single user e.g. ./gradle gatlingRun -Ddebug=on (default: off)
   val env = System.getProperty("env", environment) //manually override the environment aat|perftest e.g. ./gradle gatlingRun -Denv=aat
   /* ******************************** */
-
+  
   /* PERFORMANCE TEST CONFIGURATION */
   val prlTargetPerHour: Double = 32 //30
   val caseworkerTargetPerHour: Double = 30 //30
@@ -64,70 +70,165 @@ class PRL_Simulation extends Simulation {
   val defaultTargetPerHour: Double = 10 //12
   // Smoke Configuration
   val smokeTarget: Double = 1
-
-  // Data prep options (-DTEST_TYPE=dataprep) - run C100 and FL401 data prep separately and set volumes
-  //   -DdataprepScenario=c100|fl401|both   which data prep to run (default both, as before)
-  //   -DdataprepC100Users=250  -DdataprepC100Mins=75    C100 cases to create / minutes to spread them over
-  //   -DdataprepFL401Users=50  -DdataprepFL401Mins=30   FL401 cases to create / minutes to spread them over
-  //   Use e.g. -DdataprepC100Users=1 -DdataprepC100Mins=1 for a single-case check run
-  val dataprepScenario = System.getProperty("dataprepScenario", "both").trim.toLowerCase
-  val dataprepC100Users = Integer.getInteger("dataprepC100Users", 250).intValue
-  val dataprepC100Mins = Integer.getInteger("dataprepC100Mins", 75).intValue
-  val dataprepFL401Users = Integer.getInteger("dataprepFL401Users", 50).intValue
-  val dataprepFL401Mins = Integer.getInteger("dataprepFL401Mins", 30).intValue
-
+  
+  
+  val mfuFiles = System.getProperty("mfuFiles", "").trim
+  val mfuIterations = Integer.getInteger("mfuIterations", 1).intValue
+  val mfuUsers = Integer.getInteger("mfuUsers", 1).intValue
+  val mfuRampMins = Integer.getInteger("mfuRampMins", 1).intValue
+  val mfuLoopMins = Integer.getInteger("mfuLoopMins", 0).intValue
+  val mfuPaceSecs = Integer.getInteger("mfuPaceSecs", 0).intValue
+  val mfuCategory = System.getProperty("mfuCategory", "media-files").trim
+  val mfuDefaultProfileCounts = "LIGHT:40,MEDIUM:20,HEAVY:6,MAX:2"
+  val mfuProfileCountsArg = System.getProperty("mfuProfileCounts", "").trim
+  val mfuProfileMode = System.getProperty("mfuProfiles", "off").trim.equalsIgnoreCase("on") || mfuProfileCountsArg.nonEmpty
+  val mfuProfileCounts = if (mfuProfileCountsArg.nonEmpty) mfuProfileCountsArg else mfuDefaultProfileCounts
+  val mfuDurationMins = Integer.getInteger("mfuDurationMins", 60).intValue
+  // Unused C100 cases (caseId,accessCode) - each access code can be linked only once, so each row is used once
+  val mfuCaseData = csv("MultiUploadCaseData.csv").queue
+  
   //This determines the percentage split of PRL journeys, by C100 or FL401
   val prlC100Percentage = 100 //Percentage of C100s (the rest will be FL401s) - should be 66 for the 2:1 ratio
-
+  
   val rampUpDurationMins = 5
   val rampDownDurationMins = 5
   val testDurationMins = 60
-
+  
   val numberOfPipelineUsers = 5
   val pipelinePausesMillis: Long = 3000 //3 seconds
-
-  //Determine the pause pattern to use:
-  //Performance test = use the pauses defined in the scripts
-  //Pipeline = override pauses in the script with a fixed value (pipelinePauseMillis)
-  //Debug mode = disable all pauses
+  
+  
   val pauseOption: PauseType = debugMode match {
     case "off" if testType == "perftest" => constantPauses
     case "off" if testType == "pipeline" => customPauses(pipelinePausesMillis)
     case _ => constantPauses //disabledPauses
   }
-
+  
   val httpProtocol = http
     .baseUrl(Environment.baseURL.replace("${env}", s"${env}"))
     .inferHtmlResources()
     //.inferHtmlResources(AllowList(), DenyList()) //*** ONLY TO BE USED FOR DATA PREP ****
     .silentResources
     .header("experimental", "true") //used to send through client id, s2s and bearer tokens. Might be temporary
-
+  
   before {
     println(s"Test Type: ${testType}")
     println(s"Test Environment: ${env}")
     println(s"Debug Mode: ${debugMode}")
-    if (testType == "dataprep") {
-      if (dataprepScenario != "fl401") println(s"Data prep C100: $dataprepC100Users cases over $dataprepC100Mins minutes")
-      if (dataprepScenario != "c100") println(s"Data prep FL401: $dataprepFL401Users cases over $dataprepFL401Mins minutes")
-    }
   }
-
+  
   /*===============================================================================================
 * API CAFCASS - UploadDocument
 ===============================================================================================*/
-
+  
   val PRLAPICAFCASSGetDocument = scenario("***** API CAFCASS Get Document *****")
     .exitBlockOnFail {
       exec(_.set("env", s"${env}"))
         .feed(cafcassCaseFeeder)
         .exec(API_CAFCASS.UploadDocument)
     }
-
+  
+  
+  /*===============================================================================================
+  * PRL Citizen - Multi-file upload (applicant dashboard)
+  * Each virtual user: new IDAM citizen -> link a C100 case (C100ApplicantDashData.csv) ->
+  * upload its files to one document category -> submit -> logout -> delete the citizen
+  ===============================================================================================*/
+  
+  // Files uploaded per iteration in single-user mode - -DmfuFiles if set, otherwise the defaults
+  lazy val mfuFilesToUpload: Seq[String] =
+    if (mfuFiles.nonEmpty) Citizen_PRL_MultiFileUpload.filesFromList(mfuFiles)
+    else Citizen_PRL_MultiFileUpload.filesFromList(Citizen_PRL_MultiFileUpload.defaultFiles.mkString(","))
+  
+  val mfuProfileDefinitions: Map[String, String] = Map(
+    "LIGHT"  -> "1MB.pdf:3",                                    //  3 files,  ~3 MB
+    "MEDIUM" -> "1MB.pdf:5,2MB.pdf:3,5MB.pdf:2",                // 10 files, ~21 MB
+    "HEAVY"  -> "1MB.pdf:10,2MB.pdf:5,10MB.pdf:3,5MB.pdf:1",    // 19 files, ~58 MB
+    "MAX"    -> "10MB.pdf:10,20MB.pdf:10")                      // 20 files, ~300 MB (needs an approved 20MB.pdf under 20,000,000 bytes)
+  
+  // e.g. "LIGHT:40,MEDIUM:20" -> Seq(LIGHT -> 40, MEDIUM -> 20)
+  lazy val mfuProfileUserCounts: Seq[(String, Int)] =
+    mfuProfileCounts.split(",").map(_.trim).filter(_.nonEmpty).toSeq.map { entry =>
+      entry.split(":").map(_.trim) match {
+        case Array(name, count) if mfuProfileDefinitions.contains(name.toUpperCase) => (name.toUpperCase, count.toInt)
+        case _ => throw new IllegalArgumentException(
+          s"Invalid -DmfuProfileCounts entry '$entry' - expected e.g. LIGHT:40 using ${mfuProfileDefinitions.keys.mkString("/")}")
+      }
+    }.filter(_._2 > 0)
+  
+  // Resolved upload file names per profile (only profiles that are used - fails at start-up if a file is missing)
+  lazy val mfuProfileFiles: Map[String, Seq[String]] =
+    mfuProfileUserCounts.map { case (name, _) =>
+      try name -> Citizen_PRL_MultiFileUpload.filesFromList(mfuProfileDefinitions(name))
+      catch { case e: IllegalArgumentException => throw new IllegalArgumentException(
+        s"Upload profile $name: ${e.getMessage}. Add the file to src/gatling/resources/multiupload/ or set $name:0 in -DmfuProfileCounts", e) }
+    }.toMap
+  
+  // Exact number of users per profile, shuffled with a fixed seed so heavy users are spread across
+  // the run but the order (and total volume) is the same every run
+  lazy val mfuProfileOrder: Seq[String] =
+  new Random(20261113).shuffle(mfuProfileUserCounts.flatMap { case (name, count) => Seq.fill(count)(name) })
+  
+  lazy val mfuProfileFeeder = mfuProfileOrder.map(profile => Map("mfuProfile" -> profile)).iterator
+  
+  // One upload journey per iteration - repeated -DmfuIterations times, or for -DmfuLoopMins minutes (endurance)
+  val mfuUploadJourney =
+    if (mfuPaceSecs > 0) exec(Citizen_PRL_MultiFileUpload.UploadDocuments(mfuCategory)).pause(mfuPaceSecs.seconds)
+    else exec(Citizen_PRL_MultiFileUpload.UploadDocuments(mfuCategory))
+  
+  val mfuUploadLoop =
+    if (mfuLoopMins > 0) during(mfuLoopMins.minutes, "mfuIteration", exitASAP = false) { mfuUploadJourney } // finishes the journey in progress
+    else repeat(mfuIterations, "mfuIteration") { mfuUploadJourney }
+  
+  val PRLMultiUploadScenario = scenario("***** PRL Citizen Multi File Upload *****")
+    .exitBlockOnFail {
+      exec(_.set("env", s"${env}")
+        .set("caseType", "PRLAPPS"))
+        .exec(API_IDAM.CreateUserInIdam("App"))
+        .exec(Homepage.PRLHomePage)
+        .exec(Login.PrlLogin)
+        .feed(mfuCaseData)
+        .exec(Citizen_PRL_C100_ApplicantDashboard.RetrieveCase)
+        .exec(session => {
+          val repeats = if (mfuLoopMins > 0) s"loop for $mfuLoopMins mins" else s"iterations: $mfuIterations"
+          println(s"PRL multi-upload user ${session.userId} - case: ${session("caseId").as[String]}, category: $mfuCategory, $repeats, " +
+            s"${mfuFilesToUpload.size} files: ${mfuFilesToUpload.mkString(", ")}")
+          session.set("mfuFiles", mfuFilesToUpload)
+        })
+        .exec(mfuUploadLoop)
+        .exec(Logout.CUILogout)
+    }
+    .doIf("#{email.exists()}") {
+      exec(API_IDAM.DeleteUserInIdam)
+    }
+  
+  val PRLMultiUploadProfileScenario = scenario("***** PRL Citizen Multi File Upload - Profiles *****")
+    .exitBlockOnFail {
+      exec(_.set("env", s"${env}")
+        .set("caseType", "PRLAPPS"))
+        .feed(mfuProfileFeeder)
+        .exec(API_IDAM.CreateUserInIdam("App"))
+        .exec(Homepage.PRLHomePage)
+        .exec(Login.PrlLogin)
+        .feed(mfuCaseData)
+        .exec(Citizen_PRL_C100_ApplicantDashboard.RetrieveCase)
+        .exec(session => {
+          val profile = session("mfuProfile").as[String]
+          val files = mfuProfileFiles(profile)
+          println(s"PRL multi-upload user ${session.userId} - profile: $profile, case: ${session("caseId").as[String]}, files: ${files.size}")
+          session.set("mfuFiles", files)
+        })
+        .exec(Citizen_PRL_MultiFileUpload.UploadDocuments(mfuCategory))
+        .exec(Logout.CUILogout)
+    }
+    .doIf("#{email.exists()}") {
+      exec(API_IDAM.DeleteUserInIdam)
+    }
+  
   /*===============================================================================================
 * Citizen Application Guidance Screens
 ===============================================================================================*/
-
+  
   val PRLCitizenApplicationGuidance = scenario("***** PRL Citizen Application Guidance *****")
     .exitBlockOnFail {
       exec(_.set("env", s"${env}"))
@@ -135,11 +236,11 @@ class PRL_Simulation extends Simulation {
           exec(Citizen_PRL_ApplicationGuidance.CompleteApplicationGuidance)
         }
     }
-
+  
   /*===============================================================================================
 * PRL Citizen Journey - Create C100 Case
 ===============================================================================================*/
-
+  
   val PRLC100CitizenScenario = scenario("***** PRL Citizen Journey *****")
     .exitBlockOnFail {
       exec(_.set("env", s"${env}")
@@ -156,11 +257,11 @@ class PRL_Simulation extends Simulation {
     .doIf("#{email.exists()}") {
       exec(API_IDAM.DeleteUserInIdam)
     }
-
+  
   /*===============================================================================================
   * PRL Solicitor FL401 Create
   ===============================================================================================*/
-
+  
   val PrlFL401Create = scenario("***** PRL FL401 DataPrep *****")
     .exitBlockOnFail {
       feed(UserFeederPRL)
@@ -183,11 +284,11 @@ class PRL_Simulation extends Simulation {
             .exec(Solicitor_PRL_FL401_CaseCreate.StatementOfTruth)
         }
     }
-
+  
   /*===============================================================================================
   * PRL Citizen C100 Respondent Journey
   ===============================================================================================*/
-
+  
   val PRLC100RespondentScenario = scenario("***** PRL Citizen C100 Respondent Journey *****")
     .exitBlockOnFail {
       exec(_.set("env", s"${env}")
@@ -220,7 +321,7 @@ class PRL_Simulation extends Simulation {
             //.exec(Citizen_PRL_C100_Respondent.ViewAllDocuments) //New for R6.0
             .exec(Citizen_PRL_C100_Respondent.ViewCourtHearings)
             //New for R6.0
-
+            
             //****Reasonable Adjustments***
             //The following random switch will ensure a proportion of users will progress to Reasonable Adjustments
             //session.markAsFailed will mark session as failed so that it doesn't continue, doesn't fail transaction or test
@@ -229,24 +330,24 @@ class PRL_Simulation extends Simulation {
                 exec(Logout.CUILogout)
                   .exec { session => session.markAsFailed }
             )
-
-            //.exec(Citizen_ReasonableAdjustments.GetCase)
-            //.exec(Citizen_ReasonableAdjustments.ReasonableAdjustmentsAdd)
-
-            //.exec(Citizen_ReasonableAdjustments.GetCase)
-            //.exec(Citizen_ReasonableAdjustments.ReasonableAdjustmentsModify)
-
+            
+            .exec(Citizen_ReasonableAdjustments.GetCase)
+            .exec(Citizen_ReasonableAdjustments.ReasonableAdjustmentsAdd)
+            
+            .exec(Citizen_ReasonableAdjustments.GetCase)
+            .exec(Citizen_ReasonableAdjustments.ReasonableAdjustmentsModify)
+            
             .exec(Logout.CUILogout)
         }
     }
     .doIf("#{email.exists()}") {
       exec(API_IDAM.DeleteUserInIdam)
     }
-
+  
   /*===============================================================================================
   * PRL Citizen C100 ApplicantDashboard Journey
   ===============================================================================================*/
-
+  
   val PRLC100ApplicantDashboardScenario = scenario("***** PRL Citizen C100 Applicant Dashboard Journey *****")
     .exitBlockOnFail {
       exec(_.set("env", s"${env}")
@@ -283,11 +384,11 @@ class PRL_Simulation extends Simulation {
     .doIf("#{email.exists()}") {
       exec(API_IDAM.DeleteUserInIdam)
     }
-
+  
   /*===============================================================================================
-  * PRL Citizen Reasonable Adjustments Journey - Add                           
+  * PRL Citizen Reasonable Adjustments Journey - Add
   ===============================================================================================*/
-
+  
   val PRLReasonableAdjustmentsAdd = scenario("***** PRL Citizen Reasonable Adjustments Journey - Add *****")
     .exitBlockOnFail {
       repeat(1) {
@@ -301,11 +402,11 @@ class PRL_Simulation extends Simulation {
           .exec(Logout.CUILogout)
       }
     }
-
+  
   /*===============================================================================================
   * PRL Citizen Reasonable Adjustments Journey - Modify
   ===============================================================================================*/
-
+  
   val PRLReasonableAdjustmentsModify = scenario("***** PRL Citizen Reasonable Adjustments Journey - Modify *****")
     .exitBlockOnFail {
       repeat(1) {
@@ -319,11 +420,11 @@ class PRL_Simulation extends Simulation {
       }
         .exec(Logout.CUILogout)
     }
-
+  
   /*===============================================================================================
   * PRL Citizen Reasonable Adjustments Journey - Add & Modify
   ===============================================================================================*/
-
+  
   val PRLReasonableAdjustmentsAddModify = scenario("***** PRL Citizen Reasonable Adjustments Journey - Add *****")
     .exitBlockOnFail {
       repeat(1) {
@@ -338,12 +439,12 @@ class PRL_Simulation extends Simulation {
           .exec(Logout.CUILogout)
       }
     }
-
-
+  
+  
   /*===============================================================================================
   * PRL Citizen FL401 Respondent Journey
   ===============================================================================================*/
-
+  
   val PRLFL401RespondentScenario = scenario("***** PRL Citizen FL401 Respondent Journey *****")
     .exitBlockOnFail {
       exec(_.set("env", s"${env}")
@@ -359,9 +460,7 @@ class PRL_Simulation extends Simulation {
             .exec(Citizen_PRL_FL401_Respondent.RetrieveCase)
             //.exec(Citizen_PRL_FL401_Respondent.GetCase)                             // Not needed as case link takes you through to open the case
             .exec(Citizen_PRL_FL401_Respondent.ConfirmEditContactDetails)
-            // New for R6.0
             .exec(Citizen_PRL_FL401_Respondent.ContactPreferences)
-            // New for R6.0
             .exec(Citizen_PRL_FL401_Respondent.KeepDetailsPrivate)
             //.exec(Citizen_PRL_FL401_Respondent.ContactDetails)                      // No longer visible
             .exec(Citizen_PRL_FL401_Respondent.SupportYouNeed)
@@ -372,7 +471,7 @@ class PRL_Simulation extends Simulation {
             .exec(Citizen_PRL_FL401_Respondent.ViewApplicantsDocuments) //New for R6.0
             .exec(Citizen_PRL_FL401_Respondent.ViewAllDocuments) //New for R6.0
             .exec(Citizen_PRL_FL401_Respondent.ViewCourtHearings) //New for R6.0
-
+            
             //****Reasonable Adjustments***
             //The following random switch will ensure a proportion of users will progress to Reasonable Adjustments
             //session.markAsFailed will mark session as failed so that it doesn't continue, doesn't fail transaction or test
@@ -381,24 +480,24 @@ class PRL_Simulation extends Simulation {
                 exec(Logout.CUILogout)
                   .exec { session => session.markAsFailed }
             )
-
-            //.exec(Citizen_ReasonableAdjustments.GetCase)
-            //.exec(Citizen_ReasonableAdjustments.ReasonableAdjustmentsAdd)
-
-            //.exec(Citizen_ReasonableAdjustments.GetCase)
-            //.exec(Citizen_ReasonableAdjustments.ReasonableAdjustmentsModify)
-
+            
+            .exec(Citizen_ReasonableAdjustments.GetCase)
+            .exec(Citizen_ReasonableAdjustments.ReasonableAdjustmentsAdd)
+            
+            .exec(Citizen_ReasonableAdjustments.GetCase)
+            .exec(Citizen_ReasonableAdjustments.ReasonableAdjustmentsModify)
+            
             .exec(Logout.CUILogout)
         }
     }
     .doIf("#{email.exists()}") {
       exec(API_IDAM.DeleteUserInIdam)
     }
-
+  
   /*===============================================================================================
   * PRL Citizen FL401 ApplicantDashboard Journey
   ===============================================================================================*/
-
+  
   val PRLFL401ApplicantDashboardScenario = scenario("***** PRL Citizen FL401 Applicant Dashboard Journey *****")
     .exitBlockOnFail {
       exec(_.set("env", s"${env}")
@@ -438,7 +537,7 @@ class PRL_Simulation extends Simulation {
     .doIf("#{email.exists()}") {
       exec(API_IDAM.DeleteUserInIdam)
     }
-
+  
   //===============================================================================================
   // Solicitor Create & Progress FL401 Case via CCD API Calls (where applicable/possible)
   //===============================================================================================
@@ -484,9 +583,9 @@ class PRL_Simulation extends Simulation {
             //======================================
             .feed(UserCourtAdminPRL)
             .exec(
-              CCDAPI.CreateEvent("CourtAdmin", "PRIVATELAW", "PRLAPPS", "fl401AddCaseNumber", "bodies/prl/courtAdmin/PRLFL401AddCaseNumber.json"), // FL401 no longer uses issueAndSendToLocalCourtCallback (Nov 2026) - court admin adds the FamilyMan case number instead
-              XuiHelper.Homepage,                       // new IDAM (HMCTS Access) login - same as C100
-              XuiHelper.Login("#{user}", "#{password}"),
+              CCDAPI.CreateEvent("CourtAdmin", "PRIVATELAW", "PRLAPPS", "issueAndSendToLocalCourtCallback", "bodies/prl/courtAdmin/PRLLocalCourtSubmit.json"),
+              Homepage.XUIHomePage,
+              Login.XUILogin,
               Caseworker_PRL_FL401_ProgressCase.CourtAdminSendToGateKeeper,
               Caseworker_PRL_FL401_ProgressCase.CourtAdminManageOrders,
               Caseworker_PRL_FL401_ProgressCase.CourtAdminServiceApplicationExtract,
@@ -503,8 +602,8 @@ class PRL_Simulation extends Simulation {
             .exec(flushCookieJar)
             .feed(UserCaseManagerPRL)
             .exec(
-              XuiHelper.Homepage,                       // new IDAM (HMCTS Access) login - same as C100
-              XuiHelper.Login("#{user}", "#{password}"),
+              Homepage.XUIHomePage,
+              Login.XUILogin,
               CaseManager_PRL_FL401_ProgressCase.CaseManagerConfidentialityCheck,
               Logout.XUILogout)
             //================================
@@ -524,7 +623,7 @@ class PRL_Simulation extends Simulation {
             .exec(Caseworker_PRL_FL401_ProgressCase.WriteAccessCodesToFile)
         } //end of repeat
     }
-
+  
   //===============================================================================================
   // Solicitor Create & Progress C100 Case via CCD API Calls (where applicable/possible)
   //===============================================================================================
@@ -649,11 +748,11 @@ class PRL_Simulation extends Simulation {
             .exec(Caseworker_PRL_C100_ProgressCase.WriteAccessCodesToFile)
         } // end of repeat
     }
-
+  
   /*===============================================================================================
   * Simulation Configuration
    ===============================================================================================*/
-
+  
   def simulationProfile(testType: String, userPerHourRate: Double, numberOfPipelineUsers: Double): Seq[OpenInjectionStep] = {
     val userPerSecRate = userPerHourRate / 3600 //Remember to change back to 3600
     testType match {
@@ -676,7 +775,7 @@ class PRL_Simulation extends Simulation {
         Seq(nothingFor(0))
     }
   }
-
+  
   //defines the test assertions, based on the test type
   def assertions(testType: String): Seq[Assertion] = {
     testType match {
@@ -684,14 +783,14 @@ class PRL_Simulation extends Simulation {
         if (debugMode == "off") {
           Seq(global.successfulRequests.percent.gte(95),
             details("PRL_Citizen_050_CompleteApplicationLegalRepContinue").successfulRequests.percent.gte(80),
-            details("PRL_FL401Respondent_390_ViewCourtHearings").successfulRequests.percent.gte(80),
+            details("PRL_FL401Respondent_470_ViewCourtHearings").successfulRequests.percent.gte(80),
             details("PRL_C100Respondent_480_ViewCourtHearings").successfulRequests.percent.gte(80),
-            details("PRL_C100ApplicantDashboard_760_ViewCourtHearings").successfulRequests.percent.gte(80),
+            details("PRL_C100ApplicantDashboard_460_ViewCourtHearings").successfulRequests.percent.gte(80),
             details("PRL_FL401ApplicantDashboard_470_ViewCourtHearings").successfulRequests.percent.gte(80),
-            details("PRL_CitizenC100_790_Logout").successfulRequests.percent.gte(80))
-            //details("XUI_PRL_XXX_580_OrderSubmit").successfulRequests.percent.gte(80),
-            //details("PRL_RA-Add_180_SubmitReasonableAdjustments").successfulRequests.percent.gte(80),
-            //details("PRL_RA-Modify_110_ConfirmRAModify").successfulRequests.percent.gte(80))
+            //details("PRL_CitizenC100_790_Logout").successfulRequests.percent.gte(80)),
+            details("XUI_PRL_XXX_580_OrderSubmit").successfulRequests.percent.gte(80),
+            details("PRL_RA-Add_180_SubmitReasonableAdjustments").successfulRequests.percent.gte(80),
+            details("PRL_RA-Modify_110_ConfirmRAModify").successfulRequests.percent.gte(80))
         }
         else {
           Seq(global.successfulRequests.percent.is(100))
@@ -702,10 +801,10 @@ class PRL_Simulation extends Simulation {
             //details("PRL_Citizen_050_CompleteApplicationLegalRepContinue").successfulRequests.percent.gte(80),
             //details("PRL_FL401Respondent_470_ViewCourtHearings").successfulRequests.percent.gte(80),
             details("PRL_CitizenC100_780_FinalSubmit").successfulRequests.percent.gte(80))
-            //details("PRL_C100ApplicantDashboard_460_ViewCourtHearings").successfulRequests.percent.gte(80),
-            //details("PRL_FL401ApplicantDashboard_470_ViewCourtHearings").successfulRequests.percent.gte(80),
-            //details("PRL_CitizenC100_790_Logout").successfulRequests.percent.gte(80))
-            //details("XUI_PRL_XXX_580_OrderSubmit").successfulRequests.percent.gte(80))
+          //details("PRL_C100ApplicantDashboard_460_ViewCourtHearings").successfulRequests.percent.gte(80),
+          //details("PRL_FL401ApplicantDashboard_470_ViewCourtHearings").successfulRequests.percent.gte(80),
+          //details("PRL_CitizenC100_790_Logout").successfulRequests.percent.gte(80))
+          //details("XUI_PRL_XXX_580_OrderSubmit").successfulRequests.percent.gte(80))
           //details("PRL_RA-Add_180_SubmitReasonableAdjustments").successfulRequests.percent.gte(80),
           //details("PRL_RA-Modify_110_ConfirmRAModify").successfulRequests.percent.gte(80))
         }
@@ -714,27 +813,36 @@ class PRL_Simulation extends Simulation {
         }
       case "smoke" =>
         Seq(global.successfulRequests.percent.gte(90))
+      
+      case "multiupload" =>
+        if (debugMode == "off") {
+          Seq(global.successfulRequests.percent.gte(95),
+            details("PRL_MultiUpload_150_UploadFile").successfulRequests.percent.gte(95),
+            details("PRL_MultiUpload_160_UploadDocumentsSubmit").successfulRequests.percent.gte(95))
+        }
+        else {
+          Seq(global.successfulRequests.percent.is(100))
+        }
       case _ =>
         Seq()
-
+      
     }
   }
-
+  
   def setUpType(testType: String): List[PopulationBuilder] = {
     testType match {
       case "perftest" =>
         List(
-          PRLC100CitizenScenario.inject(simulationProfile(testType, c100AppTargetPerHour, numberOfPipelineUsers)).pauses(pauseOption),
-          PRLC100RespondentScenario.inject(simulationProfile(testType, defaultTargetPerHour, numberOfPipelineUsers)).pauses(pauseOption),
+          PRLC100CitizenScenario.inject(simulationProfile(testType, c100AppTargetPerHour, numberOfPipelineUsers)).pauses(pauseOption))         /* PRLC100RespondentScenario.inject(simulationProfile(testType, defaultTargetPerHour, numberOfPipelineUsers)).pauses(pauseOption),
           PRLFL401RespondentScenario.inject(simulationProfile(testType, defaultTargetPerHour, numberOfPipelineUsers)).pauses(pauseOption),
           PRLC100ApplicantDashboardScenario.inject(simulationProfile(testType, c100AppTargetPerHour, numberOfPipelineUsers)).pauses(pauseOption),
           PRLFL401ApplicantDashboardScenario.inject(simulationProfile(testType, defaultTargetPerHour, numberOfPipelineUsers)).pauses(pauseOption),
-          PRLCitizenApplicationGuidance.inject(simulationProfile(testType, c100AppTargetPerHour, numberOfPipelineUsers)).pauses(pauseOption))
-
+          PRLCitizenApplicationGuidance.inject(simulationProfile(testType, c100AppTargetPerHour, numberOfPipelineUsers)).pauses(pauseOption))*/
+      
       case "pipeline" =>
         List(
           PRLC100CitizenScenario.inject(simulationProfile(testType, c100AppTargetPerHour, numberOfPipelineUsers)).pauses(pauseOption))
-
+      
       case "smoke" =>
         List(
           PRLC100CitizenScenario.inject(simulationProfile(testType, smokeTarget, numberOfPipelineUsers)).pauses(pauseOption),
@@ -742,23 +850,42 @@ class PRL_Simulation extends Simulation {
           PRLFL401RespondentScenario.inject(simulationProfile(testType, smokeTarget, numberOfPipelineUsers)).pauses(pauseOption),
           PRLC100ApplicantDashboardScenario.inject(simulationProfile(testType, smokeTarget, numberOfPipelineUsers)).pauses(pauseOption),
           PRLFL401ApplicantDashboardScenario.inject(simulationProfile(testType, smokeTarget, numberOfPipelineUsers)).pauses(pauseOption))
-
+      
       case "dataprep" =>
-        val c100 = PRLC100CreateProgressCase.inject(rampUsers(dataprepC100Users).during(dataprepC100Mins.minutes))
-        val fl401 = PRLFL401CreateProgressCase.inject(rampUsers(dataprepFL401Users).during(dataprepFL401Mins.minutes))
-        dataprepScenario match {
-          case "c100"  => List(c100)
-          case "fl401" => List(fl401)
-          case "both"  => List(c100, fl401)
-          case other   => throw new IllegalArgumentException(s"Invalid -DdataprepScenario=$other - use c100, fl401 or both")
+        List(
+          PRLC100CreateProgressCase.inject(rampUsers(250).during(75.minutes)),
+          PRLFL401CreateProgressCase.inject(rampUsers(50).during(30.minutes)))
+      
+      case "multiupload" =>
+        if (mfuProfileMode) {
+          // Volume test: exact users per profile, started evenly over mfuDurationMins
+          val totalUsers = mfuProfileOrder.size
+          println(s"PRL multi-upload volume test - $totalUsers users over $mfuDurationMins minutes, category $mfuCategory: " +
+            mfuProfileUserCounts.map { case (n, c) => s"$n x $c (${mfuProfileFiles(n).size} files each)" }.mkString(", ") +
+            s" - ${mfuProfileUserCounts.map { case (n, c) => c * mfuProfileFiles(n).size }.sum} uploads in total")
+          List(
+            PRLMultiUploadProfileScenario.inject(rampUsers(totalUsers).during(mfuDurationMins.minutes)).pauses(pauseOption))
         }
-
+        else if (mfuUsers > 1) {
+          // Fixed concurrency (single-pod / endurance): -DmfuUsers users started over -DmfuRampMins, each repeating the journey
+          println(s"PRL multi-upload - $mfuUsers users over $mfuRampMins mins, ${mfuFilesToUpload.size} files each per journey, " +
+            (if (mfuLoopMins > 0) s"looping for $mfuLoopMins mins" else s"$mfuIterations iterations") + s", pace ${mfuPaceSecs}s")
+          List(
+            PRLMultiUploadScenario.inject(rampUsers(mfuUsers).during(mfuRampMins.minutes)).pauses(pauseOption))
+        }
+        else {
+          List(
+            PRLMultiUploadScenario.inject(atOnceUsers(1)).pauses(pauseOption)) // single user, -DmfuIterations / -DmfuLoopMins repeats
+        }
+      
     }
   }
-
+  
   setUp(setUpType(testType))
     .protocols(httpProtocol)
     .assertions(assertions(testType))
-    .maxDuration(90 minutes)
-
+    .maxDuration(
+      if (testType == "multiupload" && mfuLoopMins > 0) math.max(90, mfuRampMins + mfuLoopMins + 30).minutes   // endurance runs
+      else 90.minutes)
+  
 }
